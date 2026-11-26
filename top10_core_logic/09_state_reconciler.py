@@ -305,6 +305,12 @@ class Reconciler:
         for bp in broker_positions:
             if getattr(bp, "product", Product.MIS) != Product.MIS:
                 continue
+            # Multi-algo isolation: In MCX Commodity mode, strictly ignore equity positions (NSE/BSE)
+            is_commodity_mode = getattr(self.config, "exchange", "MCX") == "MCX" or any("SILVER" in s or "GOLD" in s or "CRUDE" in s for s in watched_symbols)
+            if is_commodity_mode:
+                is_mcx_sym = any(bp.symbol.upper().startswith(r) for r in ("SILVER", "GOLD", "CRUDE", "COPPER", "ZINC", "NATURALGAS", "NATGAS", "ALUM", "LEAD"))
+                if not is_mcx_sym and bp.symbol not in watched_symbols:
+                    continue
             bp_qty = abs(bp.quantity)
             bp_side = Side.SELL if bp.quantity < 0 else getattr(bp, "side", Side.BUY)
             if bp_qty == 0:
@@ -793,7 +799,12 @@ class Reconciler:
         while time_module.time() - start_t < timeout_sec:
             try:
                 fresh_bp = self.broker.get_positions()
-                open_bp = [p for p in fresh_bp if getattr(p, "product", Product.MIS) == Product.MIS and abs(p.quantity) > 0]
+                is_comm = getattr(self.config, "exchange", "MCX") == "MCX" or any("SILVER" in s or "GOLD" in s or "CRUDE" in s for s in self.sm.positions)
+                open_bp = [
+                    p for p in fresh_bp
+                    if getattr(p, "product", Product.MIS) == Product.MIS and abs(p.quantity) > 0
+                    and (p.symbol in self.sm.positions or (is_comm and any(p.symbol.upper().startswith(r) for r in ("SILVER", "GOLD", "CRUDE", "COPPER", "ZINC", "NATURALGAS", "NATGAS", "ALUM", "LEAD"))))
+                ]
                 remaining_symbols = [p.symbol for p in open_bp]
 
                 # Check if all strategy orders reached terminal status
@@ -821,7 +832,12 @@ class Reconciler:
         if not all_flat:
             try:
                 fresh_bp = self.broker.get_positions()
-                open_bp = [p for p in fresh_bp if getattr(p, "product", Product.MIS) == Product.MIS and abs(p.quantity) > 0]
+                is_comm = getattr(self.config, "exchange", "MCX") == "MCX" or any("SILVER" in s or "GOLD" in s or "CRUDE" in s for s in self.sm.positions)
+                open_bp = [
+                    p for p in fresh_bp
+                    if getattr(p, "product", Product.MIS) == Product.MIS and abs(p.quantity) > 0
+                    and (p.symbol in self.sm.positions or (is_comm and any(p.symbol.upper().startswith(r) for r in ("SILVER", "GOLD", "CRUDE", "COPPER", "ZINC", "NATURALGAS", "NATGAS", "ALUM", "LEAD"))))
+                ]
                 remaining_symbols = [p.symbol for p in open_bp]
                 unconfirmed_orders = []
                 for oid in all_tracked_order_ids:

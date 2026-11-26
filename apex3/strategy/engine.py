@@ -1754,6 +1754,13 @@ class StrategyEngine:
                 qty = abs(position.quantity)
                 if qty <= 0:
                     continue
+                # Multi-algo isolation: In MCX Commodity mode, strictly ignore equity positions (NSE/BSE)
+                # to prevent cross-algo interference or P&L contamination with an existing equity algo.
+                is_commodity_mode = getattr(self.config, "exchange", "MCX") == "MCX" or any("SILVER" in s or "GOLD" in s or "CRUDE" in s for s in self.get_active_watchlist())
+                if is_commodity_mode:
+                    is_mcx_sym = any(position.symbol.upper().startswith(r) for r in ("SILVER", "GOLD", "CRUDE", "COPPER", "ZINC", "NATURALGAS", "NATGAS", "ALUM", "LEAD"))
+                    if not is_mcx_sym and position.symbol not in self.get_active_watchlist():
+                        continue
                 pos_side = Side.SELL if position.quantity < 0 else position.side
                 mark = self.broker.get_quote(position.symbol)
                 if not mark.is_fresh or mark.last_price <= 0:
