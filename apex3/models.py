@@ -180,7 +180,7 @@ def make_broker_tag(session_tag: str = "AURUM", symbol: str = "", suffix: str = 
     - session_tag prefix (up to 5 chars, default 'AURUM')
     - symbol (up to 6 chars, e.g. 'SLVMIC', 'GLDGIN', 'GLDTEN', 'SLVM', 'GLDM')
     - suffix (up to 6 chars, e.g. 'ORB', 'SL', 'TGT', 'EMG', 'FLT', 'NWS', 'EXT')
-    Joined by '_' and truncated to at most 20 characters total.
+    Concatenated with no separator (Kite accepts alphanumeric tags only) and truncated to 20 chars.
     Ensures tag.startswith(session_tag_prefix) always matches.
     """
     prefix = (session_tag or "AURUM")[:5]
@@ -205,7 +205,7 @@ def make_broker_tag(session_tag: str = "AURUM", symbol: str = "", suffix: str = 
     sym_short = "".join(ch for ch in sym_clean if ch.isascii() and ch.isalnum())[:6]
     sfx = "".join(ch for ch in (suffix or "") if ch.isascii() and ch.isalnum())[:6]
     parts = [p for p in (prefix, sym_short, sfx) if p]
-    tag = "_".join(parts)
+    tag = "".join(parts)
     return tag[:20]
 
 

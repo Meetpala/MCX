@@ -366,6 +366,37 @@ def size_position(
                 break
             q_final -= lot_size
 
+    if q_final <= 0 and min(q_notional, q_margin) < lot_size <= q_risk:
+        # Risk budget allows a lot but the account cannot carry one: say so, rather than blaming risk.
+        return SizingResult(
+            symbol=symbol,
+            quantity=0,
+            is_valid=False,
+            side=side,
+            entry_price=entry_price,
+            stop_price=stop_price,
+            per_share_risk=per_lot_risk,
+            notional_value=0.0,
+            trade_risk_rupees=trade_risk_rupees,
+            usable_margin=usable_margin,
+            per_symbol_budget=per_symbol_budget,
+            effective_leverage=effective_leverage,
+            q_notional=q_notional,
+            q_risk=q_risk,
+            q_margin=q_margin,
+            gate=GateResult(
+                name="SIZING_QUANTITY",
+                status=GateStatus.FAIL,
+                reason=(
+                    f"Capital too small for one lot: notional Rs. {notional_per_lot:,.0f} per lot vs "
+                    f"per-position budget Rs. {per_symbol_budget:,.0f} (usable margin Rs. {usable_margin:,.0f})"
+                ),
+                data={"q_notional": q_notional, "q_risk": q_risk, "q_margin": q_margin},
+            ),
+            rejection_code="INSUFFICIENT_CAPITAL_FOR_ONE_LOT",
+            rejection_reason=f"One lot (Rs. {notional_per_lot:,.0f} notional) exceeds the per-position budget Rs. {per_symbol_budget:,.0f}",
+        )
+
     if q_final <= 0:
         return SizingResult(
             symbol=symbol,

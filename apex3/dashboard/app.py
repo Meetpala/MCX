@@ -29,6 +29,7 @@ from apex3.journal.sqlite_journal import Journal
 from apex3.strategy.engine import StrategyEngine
 
 import secrets
+import time
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -42,6 +43,7 @@ def create_app(engine: StrategyEngine, config: AppConfig, journal: Journal) -> F
     )
 
     _runtime_token = secrets.token_hex(16)
+    _health_cache = {"at": -1e9, "valid": False}
 
     def _get_operator_token() -> str:
         return (
@@ -98,11 +100,14 @@ def create_app(engine: StrategyEngine, config: AppConfig, journal: Journal) -> F
     def health():
         """Lightweight local healthcheck endpoint for Docker/systemd monitoring."""
         now_ist = engine.scheduler.now_ist() if hasattr(engine, "scheduler") else datetime.now(IST)
-        session_valid = False
-        try:
-            session_valid = bool(engine.broker.is_session_valid())
-        except Exception:
-            session_valid = False
+        now_mono = time.monotonic()
+        if now_mono - _health_cache["at"] > 30.0:
+            try:
+                _health_cache["valid"] = bool(engine.broker.is_session_valid())
+            except Exception:
+                _health_cache["valid"] = False
+            _health_cache["at"] = now_mono
+        session_valid = bool(_health_cache["valid"])
         return jsonify({
             "status": "healthy" if session_valid else "degraded",
             "mode": config.mode.upper(),
@@ -114,9 +119,14 @@ def create_app(engine: StrategyEngine, config: AppConfig, journal: Journal) -> F
     @app.route("/")
     def index():
         allow_external = getattr(getattr(config, "dashboard", None), "host", "127.0.0.1") == "0.0.0.0"
+        # The operator token is embedded in the page only for an authorised caller: loopback, a valid
+        # Authorization header, or a matching ?token=... on the URL. Binding to 0.0.0.0 alone must
+        # never expose it, since the token unlocks pause / flatten / watchlist / token endpoints.
         token_to_render = ""
-        if _is_authorized() or allow_external:
-            token_to_render = _get_operator_token()
+        expected = _get_operator_token()
+        url_token = request.args.get("token", "")
+        if _is_authorized() or (expected and url_token and secrets.compare_digest(url_token, expected)):
+            token_to_render = expected
         return render_template("dashboard.html", mode=config.mode, operator_token=token_to_render)
 
     @app.route("/login/kite")
@@ -207,9 +217,11 @@ def create_app(engine: StrategyEngine, config: AppConfig, journal: Journal) -> F
         if not _is_authorized():
             return jsonify({"error": "Unauthorized: valid operator token required"}), 401
         payload = request.get_json(silent=True) or {}
-        token = payload.get("access_token", "").strip()
+        token = str(payload.get("access_token", "")).strip()
         if not token:
             return jsonify({"error": "Bad request: 'access_token' field is required"}), 400
+        if len(token) > 128 or not all(ch.isascii() and (ch.isalnum() or ch in "_-") for ch in token):
+            return jsonify({"error": "Bad request: 'access_token' contains invalid characters"}), 400
 
         try:
             os.environ["KITE_ACCESS_TOKEN"] = token

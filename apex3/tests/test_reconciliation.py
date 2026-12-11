@@ -22,18 +22,19 @@ def test_detect_unknown_manual_positions(test_setup):
     """When an unmanaged/foreign MIS position exists on broker, audit must fail."""
     broker, sm, journal, reconciler = test_setup
 
-    # Simulate a manual position on the broker
-    broker._positions["INFY"] = PositionState(
-        symbol="INFY",
+    # Simulate a manual MCX position on the broker. (Equity positions are deliberately ignored in
+    # commodity mode because the equity bot shares the same Zerodha account.)
+    broker._positions["GOLDM26FEBFUT"] = PositionState(
+        symbol="GOLDM26FEBFUT",
         side=Side.BUY,
-        quantity=50,
-        average_entry=1500.0,
+        quantity=1,
+        average_entry=135000.0,
     )
 
-    status = reconciler.audit_startup_state(watched_symbols=["RELIANCE", "TCS"])
+    status = reconciler.audit_startup_state(watched_symbols=["SILVERMIC26FEBFUT"])
     assert not status.is_clean
     assert status.has_unknown_positions
-    assert "INFY" in status.unknown_symbols
+    assert "GOLDM26FEBFUT" in status.unknown_symbols
 
 
 def test_verify_unprotected_positions(test_setup):

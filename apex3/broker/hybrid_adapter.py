@@ -11,6 +11,7 @@ to Zerodha. Angel One is used solely as a read-only market data stream.
 from __future__ import annotations
 
 import inspect
+from dataclasses import replace
 import logging
 from datetime import date, datetime
 from typing import Optional
@@ -41,6 +42,10 @@ class HybridBrokerAdapter(BrokerInterface):
     ) -> None:
         self.data_provider = data_provider
         self.execution_broker = execution_broker
+        # Execution-broker symbol -> data-provider symbol for the SAME contract.
+        # Zerodha names MCX futures ROOT+YY+MMM+FUT (SILVERMIC26FEBFUT) while Angel One uses
+        # ROOT+DD+MMM+YY+FUT (SILVERMIC27FEB26FUT); the engine always speaks the execution name.
+        self._data_symbol_map: dict[str, str] = {}
         logger.info(
             "Initialized APEX-3 HYBRID BROKER ADAPTER: [Data: Angel One SmartAPI (Free)] -> [Execution: Zerodha Personal (Free)]"
         )
@@ -55,10 +60,17 @@ class HybridBrokerAdapter(BrokerInterface):
             return "MCX"
         return exchange or "NSE"
 
+    def _to_data_symbol(self, symbol: str) -> str:
+        """Translate an execution-broker symbol to the data provider's name for the same contract."""
+        return self._data_symbol_map.get(str(symbol).upper(), symbol)
+
     def get_quote(self, symbol: str, exchange: Optional[str] = None) -> Quote:
         """Fetch live quote from Angel One free data feed."""
         exchange = self._infer_exchange(symbol, exchange)
-        q = self.data_provider.get_quote(symbol=symbol, exchange=exchange)
+        data_symbol = self._to_data_symbol(symbol)
+        q = self.data_provider.get_quote(symbol=data_symbol, exchange=exchange)
+        if q is not None and data_symbol != symbol:
+            q = replace(q, symbol=str(symbol).upper())
         from apex3.broker.paper import PaperBroker
         if isinstance(self.execution_broker, PaperBroker) and q is not None:
             if q.last_price > 0:
@@ -71,9 +83,18 @@ class HybridBrokerAdapter(BrokerInterface):
         first_sym = symbols[0] if symbols else ""
         exchange = self._infer_exchange(first_sym, exchange)
         if hasattr(self.data_provider, "get_quotes_batch"):
-            batch = self.data_provider.get_quotes_batch(symbols, exchange=exchange)
+            data_symbols = [self._to_data_symbol(s) for s in symbols]
+            raw_batch = self.data_provider.get_quotes_batch(data_symbols, exchange=exchange)
+            batch = raw_batch
+            if isinstance(raw_batch, dict) and data_symbols != list(symbols):
+                # Re-key quotes back to the names the engine asked for.
+                batch = {}
+                for orig, data_sym in zip(symbols, data_symbols):
+                    q = raw_batch.get(str(data_sym).replace("-EQ", "").upper()) or raw_batch.get(data_sym)
+                    if q is not None:
+                        batch[orig] = replace(q, symbol=str(orig).upper()) if data_sym != orig else q
         else:
-            batch = {sym: self.data_provider.get_quote(sym, exchange=self._infer_exchange(sym, exchange)) for sym in symbols}
+            batch = {sym: self.get_quote(sym, exchange=self._infer_exchange(sym, exchange)) for sym in symbols}
         from apex3.broker.paper import PaperBroker
         if isinstance(self.execution_broker, PaperBroker) and isinstance(batch, dict):
             for sym, q in batch.items():
@@ -94,7 +115,7 @@ class HybridBrokerAdapter(BrokerInterface):
         """Fetch historical candles from Angel One free data feed."""
         exchange = self._infer_exchange(symbol, exchange)
         return self.data_provider.get_historical(
-            symbol=symbol,
+            symbol=self._to_data_symbol(symbol),
             interval=interval,
             from_dt=from_dt,
             to_dt=to_dt,
@@ -124,11 +145,12 @@ class HybridBrokerAdapter(BrokerInterface):
                 logger.warning("Could not fetch execution broker instrument info for %s: %s", symbol, e)
 
         # 2. Query data provider for Angel streaming token and cached circuits
-        data_info = self.data_provider.get_instrument_info(symbol=symbol, exchange=exchange)
+        data_symbol = self._to_data_symbol(symbol)
+        data_info = self.data_provider.get_instrument_info(symbol=data_symbol, exchange=exchange)
         angel_token = getattr(data_info, "exchange_token", "") or getattr(data_info, "instrument_token", "")
         if not angel_token and hasattr(self.data_provider, "resolve_token"):
             try:
-                angel_token = self.data_provider.resolve_token(symbol, exchange) or ""
+                angel_token = self.data_provider.resolve_token(data_symbol, exchange) or ""
             except Exception:
                 pass
 
@@ -137,7 +159,7 @@ class HybridBrokerAdapter(BrokerInterface):
             low_c = data_info.lower_circuit if data_info.lower_circuit > 0 else exec_info.lower_circuit
             t_size = exec_info.tick_size if exec_info.tick_size > 0 else data_info.tick_size
             if (up_c <= 0 or low_c <= 0) and t_size > 0:
-                cached_q = getattr(self.data_provider, "_quote_cache", {}).get(symbol)
+                cached_q = getattr(self.data_provider, "_quote_cache", {}).get(data_symbol)
                 ref_px = 0.0
                 if cached_q:
                     ref_px = cached_q.close if cached_q.close > 0 else cached_q.last_price
@@ -201,7 +223,31 @@ class HybridBrokerAdapter(BrokerInterface):
             data_resolved = self.data_provider.resolve_active_mcx_futures(
                 symbol_roots, min_days_to_expiry=min_days_to_expiry, as_of=as_of
             )
-        return exec_resolved or data_resolved
+        if not exec_resolved:
+            return data_resolved
+
+        # Pair each execution contract with the data contract of the SAME expiry. A root whose data
+        # contract is missing or has a different expiry is dropped: trading one contract off another
+        # contract's prices is never acceptable, so the caller must not get a tradable symbol for it.
+        paired: dict[str, InstrumentInfo] = {}
+        for root, exec_info in exec_resolved.items():
+            data_info = data_resolved.get(root)
+            if data_info is None:
+                if hasattr(self.data_provider, "resolve_active_mcx_futures"):
+                    logger.critical("No data-feed contract found for %s (%s); symbol disabled", root, exec_info.symbol)
+                    continue
+                paired[root] = exec_info
+                continue
+            e_exp, d_exp = getattr(exec_info, "expiry_date", None), getattr(data_info, "expiry_date", None)
+            if e_exp is None or d_exp is None or e_exp != d_exp:
+                logger.critical(
+                    "Contract mismatch for %s: execution %s (expiry %s) vs data %s (expiry %s); symbol disabled",
+                    root, exec_info.symbol, e_exp, data_info.symbol, d_exp,
+                )
+                continue
+            self._data_symbol_map[str(exec_info.symbol).upper()] = str(data_info.symbol).upper()
+            paired[root] = exec_info
+        return paired
 
     # ── Order Execution & Portfolio (Delegated to Zerodha Personal) ──
 
@@ -272,7 +318,7 @@ class HybridBrokerAdapter(BrokerInterface):
             if not data_valid and hasattr(self.data_provider, "authenticate"):
                 logger.warning("Angel One data session invalid; attempting automatic self-heal authentication...")
                 try:
-                    self.data_provider.authenticate()
+                    self.data_provider.authenticate(force=True)
                     data_valid = bool(self.data_provider.is_session_valid())
                 except Exception as auth_err:
                     logger.error("Angel One auto self-heal authentication failed: %s", auth_err)

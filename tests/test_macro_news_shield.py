@@ -3,7 +3,7 @@
 Comprehensive test suite for the Macro Blackout & News Catalyst Shield in APEX-3-MCX:
 Test 1: Verify T - 15m to T + 5m around a High-Impact USD CPI event blocks new entries with MACRO_EVENT_BLACKOUT.
 Test 2: Verify an open SILVERMIC position at +0.85R automatically ratchets its stop to BE+ (Entry + Charges + 2 ticks) at T - 5m before NFP.
-Test 3: Verify an unbuffered open position at +0.20R executes a tracked marketable limit exit (APEX3_SLVMIC_NWS) at T - 3m before FOMC.
+Test 3: Verify an unbuffered open position at +0.20R executes a tracked marketable limit exit (APEX3SLVMICNWS) at T - 3m before FOMC.
 Test 4: Verify a Cooler-than-expected US CPI print (Actual 2.8% < Forecast 3.0%) produces macro_score >= +0.60, blocks Side.SELL breakouts, boosts Side.BUY conviction by 1.40x, and expands target from 2.50R to 3.50R.
 Test 5: Verify scraper network timeout gracefully degrades to macro_score = 0.0 in < 1ms without raising unhandled exceptions in evaluate_step().
 """
@@ -183,7 +183,7 @@ class TestMacroNewsShield:
         assert "BE+" in shield_eval.reason
 
     def test_3_unbuffered_position_executes_protective_exit_before_fomc(self):
-        """Test 3: Verify an unbuffered open position at +0.20R executes a tracked marketable limit exit (APEX3_SLVMIC_NWS) at T - 3m before FOMC."""
+        """Test 3: Verify an unbuffered open position at +0.20R executes a tracked marketable limit exit (APEX3SLVMICNWS) at T - 3m before FOMC."""
         mock_broker = MagicMock()
         mock_journal = MagicMock()
         mock_logger = MagicMock()
@@ -227,7 +227,9 @@ class TestMacroNewsShield:
 
         def fake_status(oid):
             if oid == "SL_INIT_001":
-                return MagicMock(status=OrderStatus.TRIGGER_PENDING, filled_quantity=0, average_price=0.0)
+                # A real broker reports the stop as CANCELLED once the cancel request is accepted.
+                sl_status = OrderStatus.CANCELLED if mock_broker.cancel_order.called else OrderStatus.TRIGGER_PENDING
+                return MagicMock(status=sl_status, filled_quantity=0, average_price=0.0)
             req = placed_orders.get(oid)
             return MagicMock(status=OrderStatus.COMPLETE, filled_quantity=1, average_price=curr_px, request=req)
         mock_broker.get_order_status.side_effect = fake_status
@@ -290,19 +292,19 @@ class TestMacroNewsShield:
         # Verify protective SL order was cancelled
         mock_broker.cancel_order.assert_called_with("SL_INIT_001")
 
-        # Verify marketable limit exit with tag APEX3_SLVMIC_NWS was placed
+        # Verify marketable limit exit with tag APEX3SLVMICNWS was placed
         expected_tag = make_broker_tag("APEX3", "SILVERMIC", "NWS")
-        assert expected_tag == "APEX3_SLVMIC_NWS"
+        assert expected_tag == "APEX3SLVMICNWS"
         assert len(placed_orders) == 1
         exit_order = next(iter(placed_orders.values()))
-        assert exit_order.tag == "APEX3_SLVMIC_NWS"
+        assert exit_order.tag == "APEX3SLVMICNWS"
         assert exit_order.side == Side.SELL
         assert exit_order.quantity == 1
 
         # Verify decision output
         assert any(d.decision == Decision.EXIT and "PRE_NEWS_PROTECTIVE_EXIT" in d.reason_codes for d in decisions)
         exit_dec = next(d for d in decisions if d.decision == Decision.EXIT)
-        assert "EXIT_NEWS_APEX3_SLVMIC_NWS" in exit_dec.broker_action
+        assert "EXIT_NEWS_APEX3SLVMICNWS" in exit_dec.broker_action
 
     def test_4_cooler_cpi_catalyst_alignment_and_target_expansion(self):
         """Test 4: Verify a Cooler-than-expected US CPI print (Actual 2.8% < Forecast 3.0%) produces macro_score >= +0.60, blocks Side.SELL breakouts, boosts Side.BUY conviction by 1.40x, and expands target from 2.50R to 3.50R."""

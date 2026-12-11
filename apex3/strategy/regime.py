@@ -63,13 +63,13 @@ def get_active_mcx_session_windows(dt: Union[date, datetime]) -> dict[str, Any]:
     if is_dst:
         close_t = time(23, 30)
         cutoff_t = time(22, 15)
-        flatten_t = time(23, 10)
+        flatten_t = time(23, 0)   # T-30: ahead of the broker's own MIS auto square-off window
         comex_start = time(17, 0)
         comex_end = time(17, 30)
     else:
         close_t = time(23, 55)
         cutoff_t = time(22, 40)
-        flatten_t = time(23, 35)
+        flatten_t = time(23, 25)  # T-30: ahead of the broker's own MIS auto square-off window
         comex_start = time(18, 0)
         comex_end = time(18, 30)
 

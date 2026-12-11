@@ -57,13 +57,8 @@ DEFAULT_ANGEL_TOKENS: dict[str, str] = {
     "LT": "11483",
     "BAJFINANCE": "317",
     "HINDUNILVR": "1394",
-    # MCX Precious Metals Watchlist Defaults
-    "SILVERMIC": "256265",
-    "GOLDGUINEA": "256266",
-    "SILVERM": "256267",
-    "GOLDM": "256268",
-    "SILVER": "256269",
-    "GOLD": "256270",
+    # MCX futures tokens change every expiry and are resolved at runtime (resolve_active_mcx_futures);
+    # there is deliberately no hard-coded fallback, so an unresolved contract fails closed.
 }
 
 MCX_COMMODITY_PREFIXES = ("SILVER", "GOLD", "CRUDE", "COPPER", "ZINC", "NATURALGAS", "NATGAS", "ALUM", "LEAD", "MCX")
@@ -206,6 +201,8 @@ class AngelDataProvider:
         self._candle_cache_ttl: float = 120.0
         self._error_backoff: dict[tuple[str, str], float] = {}
         self._last_reauth_mono: float = 0.0
+        self._session_checked_mono: float = 0.0
+        self._session_check_ttl: float = 60.0
 
         if api_key and client_code and pin and totp_secret:
             self.authenticate()
@@ -280,17 +277,29 @@ class AngelDataProvider:
                     self._last_reauth_mono = now_m
                     return self.authenticate(force=True)
             return False
+        # getProfile is rate-limited by Angel; one check a minute is enough to catch the daily expiry.
+        if (time.monotonic() - self._session_checked_mono) < self._session_check_ttl:
+            return True
         try:
             if hasattr(self._smart_api, "getProfile"):
                 prof = self._smart_api.getProfile(self._refresh_token)
-                if prof and prof.get("status") is False:
+                rejected = isinstance(prof, dict) and (
+                    prof.get("status") is False
+                    or prof.get("success") is False
+                    or str(prof.get("errorCode", "") or prof.get("errorcode", "")).upper().startswith("AG8")
+                )
+                if rejected:
                     if self.api_key and self.client_code and self.pin and self.totp_secret:
                         now_m = time.monotonic()
                         if now_m - self._last_reauth_mono > 60.0:
                             logger.info("Angel One daily token expired; auto-refreshing session via TOTP...")
                             self._last_reauth_mono = now_m
-                            return self.authenticate(force=True)
+                            ok = self.authenticate(force=True)
+                            if ok:
+                                self._session_checked_mono = time.monotonic()
+                            return ok
                     return False
+            self._session_checked_mono = time.monotonic()
             return True
         except Exception as e:
             logger.warning("Angel One session validity check failed: %s", e)
@@ -302,8 +311,9 @@ class AngelDataProvider:
         if exchange != "MCX" and clean.startswith(MCX_COMMODITY_PREFIXES):
             exchange = "MCX"
 
-        # For equity, cached tokens are static; for MCX futures, dynamically resolve front-month
-        if exchange != "MCX" and clean in self._token_cache:
+        # Equity tokens are static. A dated MCX contract (…FUT) keeps one token for its whole life,
+        # so once resolved it is served from cache instead of calling searchScrip on every quote.
+        if clean in self._token_cache and (exchange != "MCX" or clean.endswith("FUT")):
             return self._token_cache[clean]
 
         if self._smart_api and self._auth_token and hasattr(self._smart_api, "searchScrip"):
@@ -638,7 +648,17 @@ class AngelDataProvider:
                             )
                         )
                     if candles:
-                        self._candle_cache[cache_key] = (now_mono, bar_bucket, candles)
+                        cached_at = now_mono
+                        if tf_min in (1, 5, 15):
+                            # If the bar that just closed is not in the response yet, retry in a few
+                            # seconds instead of serving this snapshot for the full cache TTL.
+                            tf_sec = tf_min * 60
+                            expected_last_start = (int(now_ts) // tf_sec) * tf_sec - tf_sec
+                            done = [c for c in candles if c.is_complete]
+                            newest_done = done[-1].timestamp.timestamp() if done else 0.0
+                            if newest_done < expected_last_start and (int(now_ts) % tf_sec) < 60:
+                                cached_at = now_mono - self._candle_cache_ttl + 6.0
+                        self._candle_cache[cache_key] = (cached_at, bar_bucket, candles)
                     return candles
             except Exception as e:
                 logger.error("Angel One get_historical error for %s: %s", clean, e)

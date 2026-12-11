@@ -55,6 +55,11 @@ class SessionsConfig:
     comex_or_end_est: str = "18:30"
     comex_entry_end_est: str = "22:15"
     eod_flatten_start_est: str = "23:35"
+    comex_entry_start_edt: str = "18:45"
+    comex_entry_start_est: str = "19:30"
+    max_trades_per_session: int = 2
+    max_losses_per_session: int = 2
+    reentry_cooldown_min: float = 10.0
 
 
 @dataclass(frozen=True)
@@ -519,6 +524,11 @@ def load_config(config_path: Optional[str] = None) -> AppConfig:
         comex_or_end_est=str(sessions_raw.get("comex_or_end_est", "18:30")),
         comex_entry_end_est=str(sessions_raw.get("comex_entry_end_est", "22:15")),
         eod_flatten_start_est=str(sessions_raw.get("eod_flatten_start_est", "23:35")),
+        comex_entry_start_edt=str(sessions_raw.get("comex_entry_start_edt", "18:45")),
+        comex_entry_start_est=str(sessions_raw.get("comex_entry_start_est", "19:30")),
+        max_trades_per_session=int(sessions_raw.get("max_trades_per_session", 2)),
+        max_losses_per_session=int(sessions_raw.get("max_losses_per_session", 2)),
+        reentry_cooldown_min=float(sessions_raw.get("reentry_cooldown_min", 10.0)),
     )
 
     gates_raw = raw.get("gates", {})

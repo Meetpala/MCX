@@ -1,7 +1,10 @@
+name: apex-mcx
+
 services:
   apex3-mcx:
     build: .
-    container_name: apex3-mcx-engine
+    image: apex-mcx:latest
+    container_name: apex-mcx-engine
     restart: unless-stopped
     env_file:
       - .env
@@ -9,7 +12,9 @@ services:
       - TZ=Asia/Kolkata
       - APEX3_DASHBOARD_HOST=0.0.0.0
     ports:
-      - "5000:5000"
+      - "127.0.0.1:5002:5000"   # HTTPS access is via the equity stack's proxy (mcx.<ip>.sslip.io)
+    networks:
+      - apex-net
     volumes:
       - ./info.log:/app/info.log
       - ./apex3_journal.db:/app/apex3_journal.db
@@ -26,3 +31,8 @@ services:
       options:
         max-size: "10m"
         max-file: "5"
+
+networks:
+  apex-net:
+    external: true
+    name: apex-net

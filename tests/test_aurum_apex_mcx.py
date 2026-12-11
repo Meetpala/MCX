@@ -170,7 +170,7 @@ class TestInvariant2USDaylightSavingTime:
         windows = get_active_mcx_session_windows(summer_date)
         assert windows["market_close"] == time(23, 30)
         assert windows["entry_cutoff"] == time(22, 15)  # T_close - 75m
-        assert windows["intraday_flatten"] == time(23, 10)  # T_close - 20m
+        assert windows["intraday_flatten"] == time(23, 0)  # T_close - 20m
         assert windows["or_comex_start"] == time(17, 0)
         assert windows["or_comex_end"] == time(17, 30)
 
@@ -199,7 +199,7 @@ class TestInvariant2USDaylightSavingTime:
         windows = get_active_mcx_session_windows(winter_date)
         assert windows["market_close"] == time(23, 55)
         assert windows["entry_cutoff"] == time(22, 40)  # T_close - 75m
-        assert windows["intraday_flatten"] == time(23, 35)  # T_close - 20m
+        assert windows["intraday_flatten"] == time(23, 25)  # T_close - 20m
         assert windows["or_comex_start"] == time(18, 0)
         assert windows["or_comex_end"] == time(18, 30)
 

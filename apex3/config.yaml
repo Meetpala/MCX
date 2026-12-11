@@ -68,6 +68,16 @@ sessions:
   comex_or_end_est: "18:30"
   comex_entry_end_est: "22:15"
   eod_flatten_start_est: "23:35"
+  # NOTE: the two eod_flatten_start_* values above are informational only. The engine flattens at
+  # market close minus 30 min (23:00 summer / 23:25 winter, see strategy/regime.py) so exits finish
+  # before Zerodha's MIS auto square-off (Rs 50 + GST per position if the broker has to do it).
+  # First new entry of the COMEX session (after the US data releases have printed):
+  comex_entry_start_edt: "18:45"
+  comex_entry_start_est: "19:30"
+  # Trade discipline per session (same rules the 1-year backtest used):
+  max_trades_per_session: 2
+  max_losses_per_session: 2
+  reentry_cooldown_min: 10
 
 gates:
   min_days_to_expiry: 5

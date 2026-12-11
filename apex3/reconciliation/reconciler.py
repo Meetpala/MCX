@@ -18,6 +18,7 @@ Reconciliation Responsibilities:
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Optional
@@ -70,6 +71,8 @@ class Reconciler:
         self.journal = journal
         self.session_tag = session_tag
         self.config = config
+        self._external_flat_seen: dict[str, int] = {}
+        self._qty_excess_warned: set[str] = set()
 
     def _confirm_order_terminal(self, order_id: str, timeout_sec: float = 3.0) -> Optional[Any]:
         """Poll broker until order reaches a terminal state (CANCELLED, REJECTED, COMPLETE)."""
@@ -230,9 +233,17 @@ class Reconciler:
             sl_order_id = self.broker.place_order(sl_req)
             if not isinstance(sl_order_id, str) or not sl_order_id:
                 return False
-            sl_state = self.broker.get_order_status(sl_order_id)
+            # Track the order id immediately: the SL is live at the broker from this point on, even
+            # if its status is still transitional. Dropping the id would leave an untracked resting
+            # stop that can later trigger and open a reverse position.
+            pos.protective_order_id = sl_order_id
+            sl_state = None
+            for _ in range(8):
+                sl_state = self.broker.get_order_status(sl_order_id)
+                if sl_state and getattr(sl_state, "status", None) != OrderStatus.PENDING:
+                    break
+                time.sleep(0.25)
             if sl_state and getattr(sl_state, "status", None) == OrderStatus.TRIGGER_PENDING:
-                pos.protective_order_id = sl_order_id
                 pos.current_stop_price = trigger_px
                 pos.phase = PositionPhase.OPEN_PROTECTED
                 logger.info("Re-attached and confirmed protective SL %s for %s @ %.2f on startup", sl_order_id, pos.symbol, trigger_px)
@@ -248,6 +259,83 @@ class Reconciler:
         except Exception as e:
             logger.error("Failed to re-attach protective SL for %s on startup: %s", pos.symbol, e)
         return False
+
+    @staticmethod
+    def _bot_owns_position(tagged_orders: list, position_side: Side) -> bool:
+        """True if this bot's own tagged orders explain an open position on `position_side`.
+
+        A strategy-tagged order earlier in the day is not enough: after the bot has entered and
+        exited, its net is zero and anything open afterwards was put on by the operator.
+        """
+        net = 0
+        live_stop = False
+        for o in tagged_orders:
+            req = getattr(o, "request", None)
+            if req is None:
+                continue
+            filled = getattr(o, "filled_quantity", 0)
+            filled = int(filled) if isinstance(filled, (int, float)) and not isinstance(filled, bool) else 0
+            net += filled if req.side == Side.BUY else -filled
+            if (
+                req.order_type == OrderType.SL
+                and o.status == OrderStatus.TRIGGER_PENDING
+                and req.side != position_side
+            ):
+                live_stop = True
+        if live_stop:
+            return True
+        return net > 0 if position_side == Side.BUY else net < 0
+
+    def _cancel_resting_bot_orders(self, managed: Any) -> None:
+        for oid in (managed.protective_order_id, managed.exit_order_id):
+            if not oid:
+                continue
+            try:
+                st = self.broker.get_order_status(oid)
+                if st and st.status in (OrderStatus.OPEN, OrderStatus.TRIGGER_PENDING, OrderStatus.PENDING):
+                    self.broker.cancel_order(oid)
+                    self._confirm_order_terminal(oid, timeout_sec=1.5)
+                    logger.warning("Cancelled resting bot order %s for %s (position no longer the bot's)", oid, managed.symbol)
+            except Exception as ce:
+                logger.error("Failed to cancel resting bot order %s for %s: %s", oid, managed.symbol, ce)
+
+    def _mark_closed_externally(self, managed: Any, code: str) -> None:
+        qty = managed.quantity
+        managed.quantity = 0
+        managed.phase = PositionPhase.CLOSED
+        managed.protective_order_id = ""
+        managed.exit_order_id = ""
+        self._external_flat_seen.pop(managed.symbol, None)
+        self.journal.log_warning(
+            severity="CRITICAL",
+            code=code,
+            message=f"{managed.symbol}: position (qty {qty}) is no longer held as the bot expects; bot orders cancelled and position released",
+            data={"symbol": managed.symbol, "quantity": qty},
+        )
+
+    def _handle_external_close(self, managed: Any) -> None:
+        """Broker reports flat while the bot still holds `managed` with resting orders."""
+        try:
+            for oid in (managed.protective_order_id, managed.exit_order_id):
+                if not oid:
+                    continue
+                st = self.broker.get_order_status(oid)
+                if st is None or st.status in (OrderStatus.COMPLETE, OrderStatus.UNKNOWN):
+                    return  # the bot's own order closed it (or state is unknown): engine handles it
+                if int(getattr(st, "filled_quantity", 0) or 0) > 0:
+                    return
+        except Exception as e:
+            logger.warning("Could not verify resting orders for %s during flat check: %s", managed.symbol, e)
+            return
+        # Require the same observation on two consecutive audits, so a position/order-book update
+        # arriving a moment apart is never mistaken for a manual close.
+        seen = self._external_flat_seen.get(managed.symbol, 0) + 1
+        self._external_flat_seen[managed.symbol] = seen
+        if seen < 2:
+            return
+        logger.critical("%s is flat at the broker but the bot's stop/exit order never filled: closed outside the bot", managed.symbol)
+        self._cancel_resting_bot_orders(managed)
+        self._mark_closed_externally(managed, "POSITION_CLOSED_EXTERNALLY")
 
     def audit_startup_state(self, watched_symbols: list[str], reattach_stops: bool = False) -> ReconciliationStatus:
         """Run on startup and reconnect to verify position state against broker.
@@ -321,9 +409,12 @@ class Reconciler:
                 managed = self.sm.positions.get(bp.symbol)
                 if managed and managed.quantity > 0:
                     if managed.phase in (PositionPhase.OPEN_PROTECTED, PositionPhase.EXITING) and (managed.protective_order_id or managed.exit_order_id):
-                        # Do not clear prematurely: let Step 11 in engine poll the protective or exit order,
-                        # log STOP_LOSS_HIT or EXIT_ORDER_COMPLETED to journal, and close cleanly.
-                        pass
+                        # Normally the bot's own stop or exit order just filled: let Step 11 in the engine
+                        # poll it, journal STOP_LOSS_HIT / EXIT_ORDER_COMPLETED and close cleanly.
+                        # But if neither order has filled and the broker is flat, the position was closed
+                        # outside the bot (by hand in Kite, or broker square-off). The resting stop/exit
+                        # orders would then OPEN A NEW REVERSE POSITION if they executed.
+                        self._handle_external_close(managed)
                     else:
                         managed.quantity = 0
                         managed.phase = PositionPhase.CLOSED
@@ -338,7 +429,7 @@ class Reconciler:
                     if getattr(o, "request", None) and o.request.symbol == bp.symbol
                     and self.sm.is_strategy_order(o.request.tag)
                 ]
-                if matching_orders:
+                if matching_orders and self._bot_owns_position(matching_orders, bp_side):
                     # Restore strategy position
                     pos = self.sm.get_or_create_position(bp.symbol)
                     pos.symbol = bp.symbol
@@ -436,9 +527,32 @@ class Reconciler:
                     # Foreign / manual position
                     unknown_symbols.append(bp.symbol)
             else:
-                if pos.quantity != bp_qty:
-                    pos.quantity = bp_qty
-                pos.side = bp_side
+                self._external_flat_seen.pop(bp.symbol, None)
+                is_open_phase = pos.phase in (PositionPhase.OPEN_PROTECTED, PositionPhase.EXITING)
+                if is_open_phase and pos.quantity > 0 and pos.side != bp_side:
+                    # The account is now on the other side of the market: the operator reversed by hand.
+                    # Cancel the bot's resting orders and hand the symbol back to the operator.
+                    logger.critical("%s: broker position side %s differs from bot side %s; treating as manual", bp.symbol, bp_side, pos.side)
+                    self._cancel_resting_bot_orders(pos)
+                    self._mark_closed_externally(pos, "EXTERNAL_REVERSAL")
+                    unknown_symbols.append(bp.symbol)
+                    continue
+                if is_open_phase and pos.quantity > 0 and bp_qty > pos.quantity:
+                    # Extra quantity was added by hand. The bot keeps managing only what it bought;
+                    # exiting the larger number would close the operator's own lots.
+                    if bp.symbol not in self._qty_excess_warned:
+                        self._qty_excess_warned.add(bp.symbol)
+                        logger.warning("%s: broker qty %d > bot qty %d; extra lots are manual and are not managed", bp.symbol, bp_qty, pos.quantity)
+                        self.journal.log_warning(
+                            severity="WARNING",
+                            code="MANUAL_QUANTITY_ADDED",
+                            message=f"{bp.symbol}: broker quantity {bp_qty} exceeds bot quantity {pos.quantity}; extra lots are not managed by the bot",
+                            data={"symbol": bp.symbol, "broker_qty": bp_qty, "bot_qty": pos.quantity},
+                        )
+                else:
+                    if pos.quantity != bp_qty:
+                        pos.quantity = bp_qty
+                    pos.side = bp_side
                 open_strategy_count += 1
 
         # Check for pending strategy entry orders in broker orderbook (PositionPhase.ENTERING)

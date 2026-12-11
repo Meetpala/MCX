@@ -146,6 +146,10 @@ class StrategyEngine:
         self._latest_margin_info: Optional[MarginInfo] = None
         self._consecutive_losses: int = 0
         self._last_trade_exit_time: Optional[datetime] = None
+        self._session_losses: dict[str, int] = {}
+        self._exit_first_seen: dict[str, datetime] = {}
+        self._exit_seen_partial: dict[str, bool] = {}
+        self._order_poll_interval_sec: float = 0.25
 
     def _ensure_ist(self, dt: datetime) -> datetime:
         """Normalize any naive or aware datetime to Asia/Kolkata (IST)."""
@@ -177,7 +181,7 @@ class StrategyEngine:
                 last_state = st
                 if st.status in (OrderStatus.CANCELLED, OrderStatus.REJECTED, OrderStatus.COMPLETE):
                     return st
-            time_mod.sleep(0.05)
+            time_mod.sleep(self._order_poll_interval_sec)
         return last_state
 
     def _confirm_protective_sl(self, sl_order_id: str, expected_qty: int, timeout_sec: float = 2.0) -> bool:
@@ -196,7 +200,7 @@ class StrategyEngine:
                     return True
                 if sl_state.status not in (OrderStatus.PENDING, None):
                     break
-            time_mod.sleep(0.05)
+            time_mod.sleep(self._order_poll_interval_sec)
         return False
 
     def _create_exit_order_request(
@@ -277,6 +281,39 @@ class StrategyEngine:
             strategy_id=self.session_tag,
         )
 
+    def _reprice_stale_exit(self, pos: Any, now: datetime, exit_state: Any = None) -> None:
+        """Cancel an exit LIMIT order that has rested unfilled for too long.
+
+        The exit is a marketable limit priced off the bid/ask at the moment it was sent. If the
+        market moves through it, it would otherwise rest forever while the position stays open and
+        (its stop already cancelled) unprotected. Once the cancel is confirmed, the EXITING branch
+        sends a fresh exit priced off the current quote on the next loop tick.
+        """
+        oid = pos.exit_order_id
+        if not oid:
+            return
+        if exit_state is not None and int(getattr(exit_state, "filled_quantity", 0) or 0) > 0:
+            self._exit_seen_partial[oid] = True
+        first = self._exit_first_seen.setdefault(oid, now)
+        max_rest = float(getattr(getattr(self.config, "entry", None), "exit_reprice_sec", 4.0) or 4.0)
+        try:
+            rested = (now - first).total_seconds()
+        except Exception:
+            rested = 0.0
+        if rested < max_rest:
+            return
+        try:
+            logger.warning("Exit order %s for %s unfilled after %.1fs; cancelling to re-price", oid, pos.symbol, rested)
+            self.broker.cancel_order(oid)
+            self.journal.log_event(
+                event_type="EXIT_ORDER_REPRICE",
+                symbol=pos.symbol,
+                data={"exit_order_id": oid, "rested_sec": round(rested, 1)},
+                explanation=f"Exit order {oid} for {pos.symbol} rested {rested:.1f}s unfilled; cancelled for re-pricing",
+            )
+        except Exception as ce:
+            logger.error("Could not cancel stale exit order %s for %s: %s", oid, pos.symbol, ce)
+
     def _on_position_closed(
         self,
         pos: PositionState,
@@ -333,11 +370,98 @@ class StrategyEngine:
                 gross_pnl = (pos.average_entry - fill_price) * closed_qty * lot_mult
 
         if gross_pnl < 0:
+            loss_key = f"{self._ensure_ist(exit_time).date().isoformat()}_{self._mcx_session_name(exit_time)}"
+            self._session_losses[loss_key] = self._session_losses.get(loss_key, 0) + 1
             self._consecutive_losses = getattr(self, "_consecutive_losses", 0) + 1
             logger.info("Trade closed at a loss (INR %.2f). Consecutive losses: %d", gross_pnl, self._consecutive_losses)
         else:
             self._consecutive_losses = 0
             logger.info("Trade closed at a profit (INR %.2f). Consecutive losses reset to 0.", gross_pnl)
+
+    # ------------------------------------------------------------------
+    # MCX session entry windows and per-session trade discipline
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _hhmm(value: str, fallback: time) -> time:
+        try:
+            hh, mm = str(value).split(":")[:2]
+            return time(int(hh), int(mm))
+        except Exception:
+            return fallback
+
+    def _mcx_session_name(self, at: datetime) -> str:
+        at_ist = self._ensure_ist(at)
+        comex_start = time(17, 0) if is_us_dst(at_ist.date()) else time(18, 0)
+        return "COMEX" if at_ist.time() >= comex_start else "MORNING"
+
+    def _mcx_entry_windows(self, session_date: date) -> dict[str, tuple[time, time]]:
+        """Entry windows (IST) per session. Outside these, positions are managed but none opened."""
+        sc = self.config.sessions
+        if is_us_dst(session_date):
+            c_start = self._hhmm(getattr(sc, "comex_entry_start_edt", "18:45"), time(18, 45))
+            c_end = self._hhmm(sc.comex_entry_end_edt, time(21, 45))
+        else:
+            c_start = self._hhmm(getattr(sc, "comex_entry_start_est", "19:30"), time(19, 30))
+            c_end = self._hhmm(sc.comex_entry_end_est, time(22, 15))
+        return {
+            "MORNING": (self._hhmm(sc.morning_or_end, time(9, 15)), self._hhmm(sc.morning_entry_end, time(13, 30))),
+            "COMEX": (c_start, c_end),
+        }
+
+    def _mcx_entry_discipline_gate(self, now: datetime, broker_orders: list) -> tuple[str, str]:
+        """Return (reason_code, explanation) if new MCX entries are blocked right now, else ("", "").
+
+        Enforces what the 1-year replay assumes, so live behaviour matches what was tested:
+        session entry windows, max entries per session, stop after N losing trades per session,
+        and a cool-down after every exit.
+        """
+        now_ist = self._ensure_ist(now)
+        session_date = now_ist.date()
+        sess = self._mcx_session_name(now_ist)
+        w_start, w_end = self._mcx_entry_windows(session_date)[sess]
+        now_t = now_ist.time()
+        if not (w_start <= now_t < w_end):
+            return (
+                "OUTSIDE_SESSION_ENTRY_WINDOW",
+                f"{sess} entries allowed only {w_start.strftime('%H:%M')}-{w_end.strftime('%H:%M')} IST; managing open positions only",
+            )
+
+        sc = self.config.sessions
+        max_trades = int(getattr(sc, "max_trades_per_session", 2))
+        max_losses = int(getattr(sc, "max_losses_per_session", 2))
+        cooldown_min = float(getattr(sc, "reentry_cooldown_min", 10.0))
+
+        losses = self._session_losses.get(f"{session_date.isoformat()}_{sess}", 0)
+        if max_losses > 0 and losses >= max_losses:
+            return ("SESSION_LOSS_LIMIT", f"{losses} losing trades already taken in the {sess} session (limit {max_losses})")
+
+        # Entry count is rebuilt from broker order tags (<prefix><sym>E<HHMM>) so it survives restarts.
+        comex_start = time(17, 0) if is_us_dst(session_date) else time(18, 0)
+        entries = 0
+        for o in broker_orders or []:
+            req = getattr(o, "request", None)
+            tag = (getattr(req, "tag", "") or "") if req else ""
+            if not tag.startswith(self.session_tag):
+                continue
+            last = tag[-5:]
+            if len(last) != 5 or last[0] != "E" or not last[1:].isdigit():
+                continue
+            if int(getattr(o, "filled_quantity", 0) or 0) <= 0:
+                continue
+            try:
+                o_t = time(int(last[1:3]), int(last[3:5]))
+            except ValueError:
+                continue
+            if ("COMEX" if o_t >= comex_start else "MORNING") == sess:
+                entries += 1
+        if max_trades > 0 and entries >= max_trades:
+            return ("SESSION_TRADE_LIMIT", f"{entries} entries already taken in the {sess} session (limit {max_trades})")
+
+        if cooldown_min > 0 and self._last_trade_exit_time is not None:
+            since = (now_ist - self._ensure_ist(self._last_trade_exit_time)).total_seconds() / 60.0
+            if 0 <= since < cooldown_min:
+                return ("REENTRY_COOLDOWN", f"Cooling off {cooldown_min:.0f} min after last exit ({since:.1f} min elapsed)")
+        return ("", "")
 
     def has_in_flight_orders(self) -> bool:
         """Return True if any managed position has orders in-flight or is unprotected."""
@@ -401,13 +525,21 @@ class StrategyEngine:
             # 2. Backfill 5m candles for benchmark and watchlist symbols
             hist_from_5m = now - timedelta(days=25)
             bench_sym = self.config.regime.benchmark_symbol
-            try:
-                bench_candles = self._filter_completed_candles(
-                    self.broker.get_historical(bench_sym, "5minute", hist_from_5m, now), now
-                )
-            except Exception as e:
-                logger.warning("Late-start benchmark backfill failed: %s", e)
-                bench_candles = []
+            bench_candles = []
+            if not (
+                getattr(self.config, "exchange", "NSE").upper() == "MCX"
+                and symbols
+                and all(s.upper().startswith(("SILVER", "GOLD", "CRUDE", "COPPER", "ZINC", "NATURALGAS", "NATGAS", "ALUM", "LEAD")) for s in symbols)
+            ):
+                # The NSE index benchmark is not used for MCX commodities (each symbol derives its
+                # own regime), so do not spend data-API quota on it.
+                try:
+                    bench_candles = self._filter_completed_candles(
+                        self.broker.get_historical(bench_sym, "5minute", hist_from_5m, now), now
+                    )
+                except Exception as e:
+                    logger.warning("Late-start benchmark backfill failed: %s", e)
+                    bench_candles = []
 
             backfilled_symbols: list[str] = []
             rebuilt_ors: list[str] = []
@@ -463,7 +595,11 @@ class StrategyEngine:
                                     side=pos.side,
                                     entry_price=pos.average_entry,
                                     initial_stop=pos.initial_stop_price,
-                                    target_r=self.config.stops.target_r,
+                                    target_r=(
+                                        max(float(self.config.stops.target_r), 4.5)
+                                        if is_mcx
+                                        else self.config.stops.target_r
+                                    ),
                                     tick_size=tick_sz,
                                 )
                 except Exception as se:
@@ -505,6 +641,7 @@ class StrategyEngine:
             self._daily_candles_cache.clear()
             self._last_entry_bar_timestamp = None
             self._flatten_completed = False
+            self._session_losses.clear()
         if self._daily_loss_halt_date is not None and self._daily_loss_halt_date != session_date:
             self._daily_loss_halt_date = None
             if self.pause_reason in ("DAILY_LOSS_LIMIT_BREACHED", "DAILY_PNL_ACCOUNTING_FAILED"):
@@ -864,9 +1001,10 @@ class StrategyEngine:
                         self.is_paused = True
                         self.pause_reason = f"PROTECTIVE_STOP_FAILED_{ent_pos.symbol}"
                 elif entry_state.status in (OrderStatus.REJECTED, OrderStatus.CANCELLED, OrderStatus.ERROR):
+                    # One entry attempt per signal bar: keep the bar marker so a rejected or
+                    # cancelled order is not resubmitted every loop tick for the rest of the bar.
                     ent_pos.phase = PositionPhase.FLAT
                     ent_pos.quantity = 0
-                    self._last_entry_bar_timestamp = None
                 else:
                     timeout_sec = getattr(getattr(self.config, "entry", None), "unfilled_timeout_sec", 30)
                     if ent_pos.entry_timestamp and (now - ent_pos.entry_timestamp).total_seconds() > timeout_sec:
@@ -946,7 +1084,6 @@ class StrategyEngine:
                         elif term_refreshed and term_refreshed.status in (OrderStatus.CANCELLED, OrderStatus.REJECTED):
                             ent_pos.phase = PositionPhase.FLAT
                             ent_pos.quantity = 0
-                            self._last_entry_bar_timestamp = None
                         else:
                             # Cancellation unconfirmed / non-terminal: do not mark FLAT! Keep ENTERING.
                             logger.warning(
@@ -1016,8 +1153,15 @@ class StrategyEngine:
                                     pos.symbol,
                                     exit_state.status.value,
                                 )
-                                if getattr(exit_state, "filled_quantity", 0) > 0:
-                                    pos.quantity = max(0, pos.quantity - exit_state.filled_quantity)
+                                ex_filled = int(getattr(exit_state, "filled_quantity", 0) or 0)
+                                if ex_filled > 0:
+                                    ex_ordered = int(getattr(getattr(exit_state, "request", None), "quantity", 0) or 0)
+                                    if ex_ordered >= ex_filled and self._exit_seen_partial.pop(pos.exit_order_id, False):
+                                        # pos.quantity was already reduced to the pending amount while resting
+                                        pos.quantity = max(0, ex_ordered - ex_filled)
+                                    else:
+                                        pos.quantity = max(0, pos.quantity - ex_filled)
+                                self._exit_first_seen.pop(pos.exit_order_id, None)
                                 pos.exit_order_id = ""
                                 if pos.quantity <= 0:
                                     pos.phase = PositionPhase.CLOSED
@@ -1026,6 +1170,7 @@ class StrategyEngine:
                             elif exit_state.pending_quantity > 0:
                                 pos.quantity = exit_state.pending_quantity
                                 pos.phase = PositionPhase.EXITING
+                                self._reprice_stale_exit(pos, now, exit_state)
                             elif hasattr(exit_state, "request") and exit_state.request and exit_state.request.quantity > 0:
                                 rem = max(0, exit_state.request.quantity - exit_state.filled_quantity)
                                 pos.quantity = rem
@@ -1048,6 +1193,8 @@ class StrategyEngine:
                             side=exit_side,
                             quantity=pos.quantity,
                             tag=make_broker_tag(self.session_tag, pos.symbol, "EXT"),
+                            # Last-resort reference only when no fresh quote exists; a resting exit
+                            # priced this way is cancelled and re-priced by _reprice_stale_exit.
                             current_price=getattr(pos, "average_entry", 0.0),
                         )
                         retry_id = self.broker.place_order(retry_exit)
@@ -1304,7 +1451,22 @@ class StrategyEngine:
                                 self.broker.cancel_order(pos.protective_order_id)
                             except Exception as c_err:
                                 logger.warning("Error cancelling stop before pre-news exit for %s: %s", pos.symbol, c_err)
-                            self._confirm_order_terminal(pos.protective_order_id, timeout_sec=2.0)
+                            nws_sl_st = self._confirm_order_terminal(pos.protective_order_id, timeout_sec=2.0)
+                            if nws_sl_st and nws_sl_st.status == OrderStatus.COMPLETE:
+                                # The stop filled while we were cancelling it: the position is already
+                                # closed, so sending the exit would open a reverse position.
+                                pos.phase = PositionPhase.CLOSED
+                                pos.quantity = 0
+                                self._on_position_closed(
+                                    pos, nws_sl_st.average_price or pos.current_stop_price, "STOP_LOSS_HIT", now, pos.protective_order_id
+                                )
+                                continue
+                            if not nws_sl_st or nws_sl_st.status not in (OrderStatus.CANCELLED, OrderStatus.REJECTED):
+                                logger.warning(
+                                    "Protective SL %s for %s not confirmed cancelled (%s); deferring pre-news exit",
+                                    pos.protective_order_id, pos.symbol, getattr(nws_sl_st, "status", "UNKNOWN"),
+                                )
+                                continue
 
                         nws_tag = make_broker_tag(self.session_tag, pos.symbol, "NWS")
                         exit_side = Side.SELL if pos.side == Side.BUY else Side.BUY
@@ -2034,11 +2196,37 @@ class StrategyEngine:
                 )
             return decisions
 
+        if getattr(self.config, "exchange", "NSE").upper() == "MCX" and symbols and all(
+            s.upper().startswith(("SILVER", "GOLD", "CRUDE", "COPPER", "ZINC", "NATURALGAS", "NATGAS", "ALUM", "LEAD")) for s in symbols
+        ):
+            block_code, block_msg = self._mcx_entry_discipline_gate(now, broker_orders)
+            if block_code:
+                if not decisions:
+                    decisions.append(
+                        StrategyDecision(
+                            decision=Decision.WAIT,
+                            timestamp_ist=now,
+                            reason_codes=[block_code],
+                            explanation=block_msg,
+                        )
+                    )
+                return decisions
+
         # -------------------------------------------------------------
         # STEP 4: Market Regime Filter Gate & Pre-Warming
         # -------------------------------------------------------------
         # 1. Pre-warm historical candles for benchmark and eligible symbols FIRST
-        bench_candles = self.broker.get_historical(self.config.regime.benchmark_symbol, "5minute", hist_from_5m, now)
+        is_mcx = getattr(self.config, "exchange", "NSE").upper() == "MCX"
+        # The NSE index benchmark is only needed when an equity symbol is being scanned. A pure
+        # commodity watchlist derives each symbol's regime from its own candles, so skip the calls.
+        skip_bench = is_mcx and bool(symbols) and all(
+            s.upper().startswith(("SILVER", "GOLD", "CRUDE", "COPPER", "ZINC", "NATURALGAS", "NATGAS", "ALUM", "LEAD")) for s in symbols
+        )
+        bench_candles = (
+            []
+            if skip_bench
+            else self.broker.get_historical(self.config.regime.benchmark_symbol, "5minute", hist_from_5m, now)
+        )
 
         stock_candles_map: dict[str, list[Candle]] = {}
         inst_map: dict[str, InstrumentInfo] = {}
@@ -2087,7 +2275,9 @@ class StrategyEngine:
             ]
 
         # 2. Batch-fetch quotes IMMEDIATELY AFTER historical pre-warm so quotes are ultra-fresh (< 0.2s old)
-        all_symbols_to_quote = [self.config.regime.benchmark_symbol] + [s for s in symbols if s != self.config.regime.benchmark_symbol]
+        all_symbols_to_quote = ([] if skip_bench else [self.config.regime.benchmark_symbol]) + [
+            s for s in symbols if s != self.config.regime.benchmark_symbol
+        ]
         batch_quotes: dict[str, Quote] = {}
         try:
             res = self.broker.get_quotes_batch(all_symbols_to_quote)
@@ -2096,8 +2286,13 @@ class StrategyEngine:
         except Exception as bqe:
             logger.warning("Batch quote fetch failed; falling back to individual quotes: %s", bqe)
 
-        bench_quote = batch_quotes.get(self.config.regime.benchmark_symbol) or self.broker.get_quote(self.config.regime.benchmark_symbol)
-        regime_eval = evaluate_market_regime(bench_candles, self.config.regime, bench_quote)
+        if skip_bench:
+            # Dashboard regime readout for MCX comes from the first watched commodity's own candles.
+            first_candles = next((c for c in stock_candles_map.values() if c), [])
+            regime_eval = evaluate_market_regime(first_candles, self.config.regime)
+        else:
+            bench_quote = batch_quotes.get(self.config.regime.benchmark_symbol) or self.broker.get_quote(self.config.regime.benchmark_symbol)
+            regime_eval = evaluate_market_regime(bench_candles, self.config.regime, bench_quote)
         self.latest_regime_eval = regime_eval
 
         if regime_eval.regime == MarketRegime.NEUTRAL and not is_mcx:
@@ -2395,14 +2590,21 @@ class StrategyEngine:
             slip_cfg = getattr(getattr(self.config, "entry", None), "max_slippage_pct", 0.15)
             slip_pct = (slip_cfg / 100.0) if slip_cfg >= 0.01 else (slip_cfg if slip_cfg > 0 else 0.0015)
 
+            # The limit must cross the live spread to be marketable: price it at the live ask (BUY) /
+            # bid (SELL), never beyond the slippage cap. Pricing at signal close +/- 1 tick rests
+            # inside the spread and only fills when price is already moving against the trade.
+            live_ask = float(quote.ask) if (quote and isinstance(getattr(quote, "ask", None), (int, float)) and quote.ask > 0) else 0.0
+            live_bid = float(quote.bid) if (quote and isinstance(getattr(quote, "bid", None), (int, float)) and quote.bid > 0) else 0.0
             if side == Side.BUY:
-                cand_price = round_to_tick(sig_price + tick, tick_size=tick)
+                cand_price = round_to_tick(max(sig_price + tick, live_ask), tick_size=tick)
                 cap_price = round_to_tick(sig_price * (1.0 + slip_pct), tick_size=tick)
                 marketable_entry_price = min(cand_price, cap_price)
                 if inst and inst.upper_circuit > 0:
                     marketable_entry_price = min(marketable_entry_price, round_to_tick(inst.upper_circuit, tick_size=tick))
             else:
                 cand_price = round_to_tick(sig_price - tick, tick_size=tick)
+                if live_bid > 0:
+                    cand_price = round_to_tick(min(cand_price, live_bid), tick_size=tick)
                 cap_price = round_to_tick(sig_price * (1.0 - slip_pct), tick_size=tick)
                 marketable_entry_price = max(cand_price, cap_price)
                 if inst and inst.lower_circuit > 0:
@@ -2702,11 +2904,14 @@ class StrategyEngine:
                 strategy_id=self.session_tag,
             )
 
+            # Mark this signal bar as attempted BEFORE sending, so a rejection, timeout or exception
+            # cannot cause the same bar's signal to be re-sent on every loop tick.
+            self._last_entry_bar_timestamp = completed_stock_candles[-1].timestamp if completed_stock_candles else now
+
             try:
                 entry_order_id = self.broker.place_order(entry_req)
                 entry_state = self.broker.get_order_status(entry_order_id)
                 if entry_state and entry_state.status in (OrderStatus.REJECTED, OrderStatus.CANCELLED, OrderStatus.ERROR):
-                    self._last_entry_bar_timestamp = None
                     rej_msg = getattr(entry_state, "rejection_reason", None) or getattr(entry_state, "status_message", "Order rejected")
                     self.journal.log_warning(
                         severity="ERROR",
@@ -2771,7 +2976,7 @@ class StrategyEngine:
                         side=side,
                         entry_price=actual_entry,
                         initial_stop=initial_stop,
-                        target_r=self.config.stops.target_r,
+                        target_r=effective_target_r,
                         tick_size=inst.tick_size,
                     )
 
@@ -2879,7 +3084,7 @@ class StrategyEngine:
                         side=side,
                         entry_price=actual_entry,
                         initial_stop=initial_stop,
-                        target_r=self.config.stops.target_r,
+                        target_r=effective_target_r,
                         tick_size=inst.tick_size,
                     )
 
