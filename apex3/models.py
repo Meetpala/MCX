@@ -201,8 +201,9 @@ def make_broker_tag(session_tag: str = "AURUM", symbol: str = "", suffix: str = 
         sym_clean = "SLV"
     elif sym_clean.upper().startswith("GOLD"):
         sym_clean = "GLD"
-    sym_short = sym_clean[:6]
-    sfx = (suffix or "")[:6]
+    # Kite tags are alphanumeric (max 20 chars).
+    sym_short = "".join(ch for ch in sym_clean if ch.isascii() and ch.isalnum())[:6]
+    sfx = "".join(ch for ch in (suffix or "") if ch.isascii() and ch.isalnum())[:6]
     parts = [p for p in (prefix, sym_short, sfx) if p]
     tag = "_".join(parts)
     return tag[:20]

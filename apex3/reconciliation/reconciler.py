@@ -305,11 +305,14 @@ class Reconciler:
         for bp in broker_positions:
             if getattr(bp, "product", Product.MIS) != Product.MIS:
                 continue
-            # Multi-algo isolation: In MCX Commodity mode, strictly ignore equity positions (NSE/BSE)
+            # Multi-algo isolation: In MCX Commodity mode, ignore NSE/BSE equity positions that are
+            # NOT in the watched symbols list. Positions in the watchlist are always inspected so that
+            # the reconciler can correctly detect unknown equity positions on a mixed-mode account.
             is_commodity_mode = getattr(self.config, "exchange", "MCX") == "MCX" or any("SILVER" in s or "GOLD" in s or "CRUDE" in s for s in watched_symbols)
             if is_commodity_mode:
                 is_mcx_sym = any(bp.symbol.upper().startswith(r) for r in ("SILVER", "GOLD", "CRUDE", "COPPER", "ZINC", "NATURALGAS", "NATGAS", "ALUM", "LEAD"))
-                if not is_mcx_sym and bp.symbol not in watched_symbols:
+                is_in_watched = bp.symbol in watched_symbols or bp.symbol in self.sm.positions
+                if not is_mcx_sym and not is_in_watched:
                     continue
             bp_qty = abs(bp.quantity)
             bp_side = Side.SELL if bp.quantity < 0 else getattr(bp, "side", Side.BUY)

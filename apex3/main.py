@@ -49,6 +49,19 @@ logger = logging.getLogger("apex3.main")
 _LOCK_HANDLE = None
 
 
+def _resolve_session_tag(default: str) -> str:
+    """Order-tag prefix that marks this bot's own orders at Zerodha.
+
+    The equity, options and MCX bots share one Zerodha account. Each must use a different
+    prefix (APEX3_SESSION_TAG, max 5 letters/digits) or they will treat each other's orders
+    as their own and cancel each other's stop-losses.
+    """
+    raw = os.environ.get("APEX3_SESSION_TAG", "")
+    clean = "".join(ch for ch in raw if ch.isascii() and ch.isalnum()).upper()[:5]
+    return clean or default
+
+
+
 def acquire_instance_lock(lock_path: str = "apex3_engine.lock") -> bool:
     """Acquire an OS-level exclusive file lock to prevent duplicate engine instances."""
     global _LOCK_HANDLE
@@ -213,7 +226,11 @@ def run_app():
         return
 
     # Initialize Strategy Engine
-    engine = StrategyEngine(config=config, broker=broker, journal=journal, trade_logger=trade_logger)
+    session_tag = _resolve_session_tag("APXMC")
+    logger.info("Order tag prefix for this bot: %s", session_tag)
+    engine = StrategyEngine(
+        config=config, broker=broker, journal=journal, session_tag=session_tag, trade_logger=trade_logger
+    )
 
     if config.exchange.upper() == "MCX":
         if getattr(args, "symbol", None):
